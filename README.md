@@ -134,3 +134,10 @@ chmod +x cleanup_browsers.sh cleanup_system.sh cleanup_wechat.sh cleanup_apps.sh
 
 macOS 清理, Mac 磁盘清理, 清理 Mac 缓存, 删除 Mac 垃圾, 微信重复文件清理, QQ重复文件清理, 清理系统缓存, Mac优化脚本, Safari缓存清理, Chrome缓存清理, Edge缓存清理, Firefox缓存清理, Tor浏览器清理, 微信缓存清理, QQ缓存清理, WPS缓存清理, Office缓存清理, Adobe临时文件清理, Mac启动项优化, 高占用进程清理
 
+## 许可证 / License
+
+Copyright (C) 2026 Shellingfordh
+
+本项目以 GNU GPL v3.0（SPDX：`GPL-3.0-only`）发布。你可以自由使用、修改和分发，但衍生作品必须以相同许可证开源；完整条款见 [LICENSE](LICENSE)。
+
+This project is licensed under the GNU GPL v3.0 (SPDX: `GPL-3.0-only`). Derivative works must be distributed under the same license. See [LICENSE](LICENSE) for the full terms.
