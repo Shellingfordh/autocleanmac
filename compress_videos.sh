@@ -10,7 +10,7 @@
 # 5. 加档从该路径已完成的下一档继续，最多 P5
 # 6. 超过上限的视频，预估收益偏低也继续入队
 # 7. 预估节省按超出每小时 300MiB 上限的体积计算，并从大到小排序
-# 8. 实际收益不足时不替换原文件
+# 8. 新文件没有变小时不替换原文件
 # 9. 历史数据库记录路径、指纹和压缩级别
 # 10. 文件大小和修改时间没变时，复用已有指纹和探测记录
 # 11. 重扫不另写扫描日志
@@ -52,22 +52,13 @@ MAX_TARGET_MB=$(awk -v s="$MAX_TARGET_SIZE" \
     'BEGIN {printf "%.2f", s/1024/1024}')
 
 # 最近 7 天：604800 秒
-SEVEN_DAYS_SECONDS=$((7000 * 24 * 3600))
+SEVEN_DAYS_SECONDS=$((7 * 24 * 3600))
 
-# 每 3000 秒重新扫描
-POLL_INTERVAL=3000000
+# 每 3600 秒重新扫描
+POLL_INTERVAL=72000
 
 # 预估收益低于 1MiB 不进入队列
 MIN_EST_SAVED_MB="2.00"
-
-# 普通视频实际至少节省 1MiB
-MIN_SAVED_MB_THRESHOLD="1.00"
-
-# 超大视频实际最少节省 10MiB
-LARGE_MIN_SAVED_MB="10.00"
-
-# 超大视频至少节省原始体积的 1%
-LARGE_MIN_SAVED_RATIO="1.00"
 
 # 最多五个压缩级别
 MAX_PROFILE=5
@@ -546,8 +537,8 @@ probe_cache_put() {
 # 数据格式：
 # PATH_HASH | PROFILE | STATUS | FINGERPRINT | TIME
 #
-# SUCCESS = 压缩成功
-# NO_GAIN = 收益不足，没有替换
+# SUCCESS = 压缩成功并已替换
+# NO_GAIN = 这一档没有变小，没有替换。未替换的原文件下次仍从已成功的下一档继续，不把失败档当成已完成。
 #
 # 注意：
 # 所有数据库读取和写入前都重新检查状态目录。
@@ -568,8 +559,7 @@ get_last_profile() {
     awk -F'|' \
         -v h="$PATH_HASH" \
         -v f="$FINGERPRINT" '
-        $1 == h && $4 == f &&
-        ($3 == "SUCCESS" || $3 == "NO_GAIN") {
+        $1 == h && $4 == f && $3 == "SUCCESS" {
 
             if ($2 > max) {
                 max=$2
@@ -595,7 +585,7 @@ get_last_profile_for_path() {
 
     awk -F'|' \
         -v h="$PATH_HASH" '
-        $1 == h && ($3 == "SUCCESS" || $3 == "NO_GAIN") {
+        $1 == h && $3 == "SUCCESS" {
 
             if ($2 > max) {
                 max=$2
@@ -1429,53 +1419,13 @@ process_video() {
         echo "📉 压缩比例：${SAVED_RATIO}%"
 
         # ----------------------------------------------------
-        # 收益门槛
+        # 只有新文件更小才替换。超过时长上限的片子，省下的体积
+        # 可能不到 10MiB，但只要比原片小就应该留下。
         # ----------------------------------------------------
 
-        local ACCEPT=1
+        if (( NEW_SIZE >= SIZE )); then
 
-        if (( IS_LARGE == 1 )); then
-
-            if ! awk \
-                -v saved="$SAVED_MB" \
-                -v ratio="$SAVED_RATIO" \
-                -v minmb="$LARGE_MIN_SAVED_MB" \
-                -v minratio="$LARGE_MIN_SAVED_RATIO" '
-                BEGIN {
-
-                    if (saved < minmb || ratio < minratio) {
-
-                        exit 1
-                    }
-                }'; then
-
-                ACCEPT=0
-            fi
-
-        else
-
-            if ! awk \
-                -v saved="$SAVED_MB" \
-                -v minmb="$MIN_SAVED_MB_THRESHOLD" '
-                BEGIN {
-
-                    if (saved < minmb) {
-
-                        exit 1
-                    }
-                }'; then
-
-                ACCEPT=0
-            fi
-        fi
-
-        # ----------------------------------------------------
-        # 收益不足
-        # ----------------------------------------------------
-
-        if (( ACCEPT == 0 )); then
-
-            echo "⚠️ 本级别实际收益不足，放弃替换"
+            echo "⚠️ 新文件没有变小，放弃替换"
 
             release_created_file "$TEMP_FILE" || true
 
@@ -1490,15 +1440,15 @@ process_video() {
                 return 1
             fi
 
-            if (( IS_LARGE == 1 )); then
+            if (( IS_LARGE == 1 && PROFILE < MAX_PROFILE )); then
 
-                echo "➡️ 超大视频继续尝试下一级压缩"
+                echo "➡️ 继续尝试下一级压缩"
 
                 continue
 
             else
 
-                echo "⏭ 普通视频结束处理"
+                echo "⏭ 结束处理"
 
                 return 0
             fi
@@ -1920,9 +1870,7 @@ echo "   P4: CRF38 / 540P"
 echo "   P5: CRF40 / 540P"
 echo ""
 echo "📊 预估收益门槛：${MIN_EST_SAVED_MB} MiB"
-echo "💾 普通视频实际收益门槛：${MIN_SAVED_MB_THRESHOLD} MiB"
-echo "💾 超大视频实际收益门槛：${LARGE_MIN_SAVED_MB} MiB"
-echo "📉 超大视频最低压缩比例：${LARGE_MIN_SAVED_RATIO}%"
+echo "💾 新文件比原片小就替换"
 echo ""
 echo "🛡 HDR 视频保护：开启"
 echo "🛡 原文件安全替换：开启"
