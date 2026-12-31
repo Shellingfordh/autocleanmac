@@ -1,21 +1,25 @@
 #!/bin/bash
 # caffeinate -d -i -m -s bash ~/Documents/compress_images.sh
-# macOS 批量图片转 WebP (极度激进画质 + 直接删除原图)
-# 仅处理过去48小时新增文件
+# macOS 批量图片转 WebP。静图压到不超过 512KB，直接删除已替换的原图。
+# 已经生成的静图 WebP 如果还大于 512KB，会再压一轮。
 # GIF 用 gif2webp 转成动态 WebP，保留动画
 # 只处理过大的 GIF。小 GIF 保持原样，不转 WebP
 # GIF 使用较快参数：-m 4，不用 -min_size。-m 6 -min_size 会让大 GIF 看起来像卡住
+# 动态 WebP 这轮不重压，避免拆帧后丢掉背景和循环信息
 
 # --- ⚙️ 配置区 ---
 SEARCH_DIRS=("$HOME/Downloads" "$HOME/Pictures")
 MIN_SIZE=51200 # 忽略小于 50KB 的文件
 GIF_MIN_SIZE=10485760 # GIF 小于 10MB 不处理
-EXTENSIONS=("jpg" "jpeg" "png" "tiff" "tif" "bmp" "gif")
+STILL_MAX_BYTES=524288 # 静图 WebP 上限 512KB。写真到 1MB 以上视为压缩不足
+STILL_MIN_QUALITY=35
+EXTENSIONS=("jpg" "jpeg" "png" "tiff" "tif" "bmp" "gif" "webp")
 COUNT_FILE="/tmp/img_compress_count_$$.txt"
 SKIP_REPEAT_FILE="/tmp/img_compress_skip_repeat_$$.txt"
+ANIM_SKIP_FILE="/tmp/img_compress_anim_skip_$$.txt"
 # 已经确认 WebP 更大的原图。文件大小、修改时间和画质都没变时，下次不再重转。
 SKIP_DIR="$HOME/Library/Caches/img_compress"
-SKIP_DB="$SKIP_DIR/skip_larger_v1.txt"
+SKIP_DB="$SKIP_DIR/skip_larger_v2.txt"
 
 # --- 🛠 初始化 ---
 
@@ -101,9 +105,73 @@ is_heif_image() {
     file -b "$1" 2>/dev/null | grep -qiE 'HEIF|HEIC'
 }
 
+is_animated_webp() {
+    webpinfo "$1" 2>/dev/null | grep -q 'Chunk ANIM '
+}
+
+still_quality_start() {
+    local BYTES=$1
+    if [ "$BYTES" -gt 10485760 ]; then
+        echo 40
+    elif [ "$BYTES" -gt 5242880 ]; then
+        echo 45
+    elif [ "$BYTES" -gt 1048576 ]; then
+        echo 50
+    else
+        echo 55
+    fi
+}
+
+encode_still() {
+    local INPUT="$1"
+    local OUTPUT="$2"
+    local QUALITY="$3"
+
+    if [ "$CONVERSION_TOOL" == "cwebp" ]; then
+        cwebp -quiet -q "$QUALITY" -m 6 "$INPUT" -o "$OUTPUT" >/dev/null 2>&1
+    else
+        ffmpeg -y -v error -nostdin -i "$INPUT" \
+            -c:v libwebp -q:v "$QUALITY" -compression_level 6 -lossless 0 "$OUTPUT" 2>/dev/null
+    fi
+}
+
+# 从起始画质往下压，直到静图不超过 512KB，或降到最低画质。
+compress_still_to_limit() {
+    local INPUT="$1"
+    local OUTPUT="$2"
+    local SOURCE_SIZE="$3"
+    local QUALITY
+    local NEW_SIZE=0
+
+    QUALITY=$(still_quality_start "$SOURCE_SIZE")
+    rm -f "$OUTPUT"
+    while :; do
+        if ! encode_still "$INPUT" "$OUTPUT" "$QUALITY"; then
+            return 1
+        fi
+        [ -f "$OUTPUT" ] || return 1
+        NEW_SIZE=$(stat -f%z "$OUTPUT")
+        if [ "$NEW_SIZE" -le "$STILL_MAX_BYTES" ] || [ "$QUALITY" -le "$STILL_MIN_QUALITY" ]; then
+            echo "$QUALITY"
+            return 0
+        fi
+        QUALITY=$((QUALITY - 5))
+        if [ "$QUALITY" -lt "$STILL_MIN_QUALITY" ]; then
+            QUALITY=$STILL_MIN_QUALITY
+        fi
+    done
+}
+
+note_anim_skip() {
+    local N=0
+    [ -f "$ANIM_SKIP_FILE" ] && N=$(cat "$ANIM_SKIP_FILE")
+    echo $((N + 1)) > "$ANIM_SKIP_FILE"
+}
+
 echo "Looking for large images in: ${SEARCH_DIRS[*]}"
 echo "Minimum size to process: $(bytes_to_human $MIN_SIZE)"
 echo "GIF minimum size to process: $(bytes_to_human $GIF_MIN_SIZE)"
+echo "Still WebP size limit: $(bytes_to_human $STILL_MAX_BYTES)"
 echo "⚠️ Warning: Original files will be DELETED permanently (not moved to Trash)."
 
 # 构建 find 命令的 -name 参数
@@ -126,40 +194,65 @@ done
 # 扫描文件
 TOTAL_SAVED=0
 echo 0 > "$SKIP_REPEAT_FILE"
+echo 0 > "$ANIM_SKIP_FILE"
 for DIR in "${SEARCH_DIRS[@]}"; do
     if [ ! -d "$DIR" ]; then echo "Warning: Directory not found: $DIR"; continue; fi
 
     # 仅查找过去2个月新增的文件
     find "$DIR" -type f -newer "$REF_TIME" -size +${MIN_SIZE}c \( "${FIND_ARGS[@]}" \) -print0 | while IFS= read -r -d '' FILE; do
         
-        if [[ "$FILE" == *.webp ]]; then continue; fi
-
         ORIGINAL_SIZE=$(stat -f%z "$FILE")
-        ORIG_SIZE_MB=$(echo "scale=2; $ORIGINAL_SIZE/1024/1024" | bc)
         EXT=$(printf '%s' "${FILE##*.}" | tr '[:upper:]' '[:lower:]')
+        BASENAME="${FILE%.*}"
+        WEBP_FILE="${BASENAME}.webp"
+        TMP_FILE="${BASENAME}.webp_compressing_tmp.webp"
+
+        # 已有静图 WebP：超过 512KB 就再压。动态 WebP 先留着。
+        if [ "$EXT" = "webp" ]; then
+            if is_animated_webp "$FILE"; then
+                note_anim_skip
+                continue
+            fi
+            if [ "$ORIGINAL_SIZE" -le "$STILL_MAX_BYTES" ]; then
+                continue
+            fi
+            QUALITY="still-512k"
+            if skip_record_matches "$FILE" "$QUALITY"; then
+                note_repeated_skip
+                continue
+            fi
+            echo "Recompressing still WebP: $(basename "$FILE") [$(bytes_to_human $ORIGINAL_SIZE)] ..."
+            rm -f "$TMP_FILE"
+            if ! USED_QUALITY=$(compress_still_to_limit "$FILE" "$TMP_FILE" "$ORIGINAL_SIZE"); then
+                echo "❌ Error: Conversion failed."
+                rm -f "$TMP_FILE"
+                continue
+            fi
+            NEW_SIZE=$(stat -f%z "$TMP_FILE")
+            if [ "$NEW_SIZE" -lt 100 ]; then
+                echo "❌ WebP output is too small. Original kept."
+                rm -f "$TMP_FILE"
+            elif [ "$NEW_SIZE" -ge "$ORIGINAL_SIZE" ]; then
+                echo "⏭ Recompress was not smaller ($(bytes_to_human $NEW_SIZE)). Original kept."
+                rm -f "$TMP_FILE"
+                remember_larger_webp "$FILE" "$QUALITY"
+            elif mv "$TMP_FILE" "$FILE"; then
+                SAVED=$((ORIGINAL_SIZE - NEW_SIZE))
+                echo "✅ Success! Final Size: $(bytes_to_human $NEW_SIZE) (Saved $(bytes_to_human $SAVED), q${USED_QUALITY})"
+            else
+                echo "❌ Error: Could not replace WebP. Original kept."
+                rm -f "$TMP_FILE"
+            fi
+            continue
+        fi
 
         # 小 GIF 不转 WebP。用户要处理的是体积过大的 GIF
         if [ "$EXT" = "gif" ] && [ "$ORIGINAL_SIZE" -lt "$GIF_MIN_SIZE" ]; then
             continue
         fi
-        
-        # --- 🧠 极度激进画质逻辑 ---
-        if (( $(echo "$ORIG_SIZE_MB > 10" | bc -l) )); then
-            QUALITY=50
-            LEVEL_TAG="Extreme(50)"
-        elif (( $(echo "$ORIG_SIZE_MB > 5" | bc -l) )); then
-            QUALITY=65
-            LEVEL_TAG="Aggressive(65)"
-        elif (( $(echo "$ORIG_SIZE_MB > 1" | bc -l) )); then
-            QUALITY=75
-            LEVEL_TAG="Medium-Aggressive(75)"
-        else
-            QUALITY=80
-            LEVEL_TAG="Effective(80)"
-        fi
 
-        BASENAME="${FILE%.*}"
-        WEBP_FILE="${BASENAME}.webp"
+        QUALITY=$(still_quality_start "$ORIGINAL_SIZE")
+        LEVEL_TAG="q${QUALITY}"
 
         if [ -f "$WEBP_FILE" ]; then continue; fi
 
@@ -231,36 +324,31 @@ for DIR in "${SEARCH_DIRS[@]}"; do
             INPUT_FILE="$DECODE_TMP"
         fi
 
-        if [ "$CONVERSION_TOOL" == "cwebp" ]; then
-            cwebp -q $QUALITY -m 6 "$INPUT_FILE" -o "$WEBP_FILE" >/dev/null 2>&1
-            RESULT=$?
-        else
-            ffmpeg -y -v error -nostdin -i "$INPUT_FILE" \
-                -c:v libwebp -q:v $QUALITY -compression_level 6 -lossless 0 "$WEBP_FILE" 2>/dev/null
-            RESULT=$?
+        rm -f "$TMP_FILE"
+        if ! USED_QUALITY=$(compress_still_to_limit "$INPUT_FILE" "$TMP_FILE" "$ORIGINAL_SIZE"); then
+            [ -n "$DECODE_TMP" ] && rm -f "$DECODE_TMP"
+            echo "❌ Error: Conversion failed."
+            rm -f "$TMP_FILE"
+            continue
         fi
 
         [ -n "$DECODE_TMP" ] && rm -f "$DECODE_TMP"
-        
-        if [ $RESULT -eq 0 ] && [ -f "$WEBP_FILE" ]; then
-            NEW_SIZE=$(stat -f%z "$WEBP_FILE")
-            
-            if [ "$NEW_SIZE" -lt 100 ]; then
-                echo "❌ WebP output is too small. Original kept."
-                rm -f "$WEBP_FILE"
-            elif [ "$NEW_SIZE" -ge "$ORIGINAL_SIZE" ]; then
-                echo "⏭ WebP is larger ($(bytes_to_human $NEW_SIZE)). Original kept."
-                rm -f "$WEBP_FILE"
-                remember_larger_webp "$FILE" "$QUALITY"
-            else
-                SAVED=$((ORIGINAL_SIZE - NEW_SIZE))
-                TOTAL_SAVED=$((TOTAL_SAVED + SAVED))
-                rm "$FILE" 
-                echo "✅ Success! Final Size: $(bytes_to_human $NEW_SIZE) (Saved $(bytes_to_human $SAVED))"
-            fi
+
+        NEW_SIZE=$(stat -f%z "$TMP_FILE")
+        if [ "$NEW_SIZE" -lt 100 ]; then
+            echo "❌ WebP output is too small. Original kept."
+            rm -f "$TMP_FILE"
+        elif [ "$NEW_SIZE" -ge "$ORIGINAL_SIZE" ]; then
+            echo "⏭ WebP is larger ($(bytes_to_human $NEW_SIZE)). Original kept."
+            rm -f "$TMP_FILE"
+            remember_larger_webp "$FILE" "$QUALITY"
+        elif mv "$TMP_FILE" "$WEBP_FILE"; then
+            SAVED=$((ORIGINAL_SIZE - NEW_SIZE))
+            rm "$FILE"
+            echo "✅ Success! Final Size: $(bytes_to_human $NEW_SIZE) (Saved $(bytes_to_human $SAVED), q${USED_QUALITY})"
         else
-            echo "❌ Error: Conversion failed."
-            rm -f "$WEBP_FILE"
+            echo "❌ Error: Could not replace with WebP. Original kept."
+            rm -f "$TMP_FILE"
         fi
     done
 done
@@ -274,4 +362,10 @@ if [ -f "$SKIP_REPEAT_FILE" ]; then
         echo "Left unchanged: $SKIP_REPEAT image(s) already known to become larger as WebP."
     fi
 fi
-rm -f "$COUNT_FILE" "$SKIP_REPEAT_FILE"
+if [ -f "$ANIM_SKIP_FILE" ]; then
+    ANIM_SKIP=$(cat "$ANIM_SKIP_FILE")
+    if [ "$ANIM_SKIP" -gt 0 ]; then
+        echo "Left unchanged: $ANIM_SKIP animated WebP file(s)."
+    fi
+fi
+rm -f "$COUNT_FILE" "$SKIP_REPEAT_FILE" "$ANIM_SKIP_FILE"
